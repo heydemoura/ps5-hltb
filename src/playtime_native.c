@@ -72,7 +72,11 @@ static void log_event(const char *format, ...) {
 }
 
 static struct hltb_game games[HLTB_CATALOG_MAX];
-static size_t game_count;
+/* The worker only appends entries, then publishes the count; readers see whole entries. */
+static _Atomic size_t game_count;
+/* Set by the UI thread when a selected title is not in the catalog. */
+static atomic_int catalog_miss;
+#define HLTB_RESCAN_SECONDS 30
 struct cache {
     atomic_int state;
     atomic_long expires;
@@ -119,10 +123,36 @@ static void clear_pending(void) {
     memset(&pending, 0, sizeof pending);
 }
 static int find_game(const char *s) {
-    for (size_t i = 0; i < game_count; i++)
+    size_t n = atomic_load_explicit(&game_count, memory_order_acquire);
+    for (size_t i = 0; i < n; i++)
         if (!strcmp(s, games[i].title))
             return (int)i;
     return -1;
+}
+/* Games installed after the payload started are missing from the startup
+ * catalog. On a miss, rescan installed metadata (worker thread, rate-limited)
+ * and append new title IDs; existing indexes and their caches stay valid. */
+static size_t refresh_catalog(time_t now, time_t *last) {
+    static struct hltb_game scan[HLTB_CATALOG_MAX];
+    if (now - *last < HLTB_RESCAN_SECONDS ||
+        !atomic_exchange_explicit(&catalog_miss, 0, memory_order_acq_rel))
+        return 0;
+    *last = now;
+    size_t n = atomic_load_explicit(&game_count, memory_order_relaxed), added = 0;
+    size_t found = hltb_catalog_load(scan, HLTB_CATALOG_MAX);
+    for (size_t i = 0; i < found && n < HLTB_CATALOG_MAX; i++) {
+        size_t j = 0;
+        while (j < n && strcmp(games[j].id, scan[i].id))
+            j++;
+        if (j < n)
+            continue;
+        games[n++] = scan[i];
+        added++;
+    }
+    if (added)
+        atomic_store_explicit(&game_count, n, memory_order_release);
+    log_event("catalog rescan found=%zu added=%zu total=%zu\n", found, added, n);
+    return added;
 }
 static int string_is(void *str, const char *s) {
     char *value = str ? mono_string_to_utf8(str) : NULL;
@@ -213,6 +243,8 @@ static void text_hook(void *node, void *label) {
         void *text = invoke(label_display, label, NULL);
         char *s = text ? mono_string_to_utf8(text) : NULL;
         int index = s ? find_game(s) : -1;
+        if (s && index < 0)
+            atomic_store_explicit(&catalog_miss, 1, memory_order_release);
         if (s)
             mono_free(s);
         void *root = ptr(node, root_off);
@@ -888,7 +920,9 @@ __attribute__((visibility("default"), noreturn)) void *elf_main(void *args) {
     worker_thread = NULL;
     int last_request = -1;
     unsigned stable_ticks = 0;
+    time_t last_rescan = 0;
     for (;;) {
+        refresh_catalog(time(NULL), &last_rescan);
         int index = atomic_load_explicit(&requested_index, memory_order_acquire);
         if (index != last_request) {
             last_request = index;

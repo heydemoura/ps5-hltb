@@ -7,6 +7,16 @@
 #undef access
 #include <assert.h>
 #include <stdlib.h>
+/* Installed metadata after a new game appeared: one known ID, one new. */
+size_t hltb_catalog_load(struct hltb_game *g, size_t cap) {
+    const char *ids[] = {"PPSA00001", "PPSA00003"}, *titles[] = {"Game A", "Game C"};
+    size_t n = 0;
+    for (; n < 2 && n < cap; n++) {
+        strcpy(g[n].id, ids[n]);
+        strcpy(g[n].title, titles[n]);
+    }
+    return n;
+}
 
 struct widget {
     struct widget *parent, *child;
@@ -153,6 +163,17 @@ int main(void) {
     parent_off=40; root_off=16; children_off=32; disposed_off=97; span_off=152; test_off=184;
     span_id_off=16; span_inner_off=72; span_outer_off=80;
     game_count=2; strcpy(games[0].title,"Game A"); strcpy(games[1].title,"Game B");
+    /* A catalog miss triggers one append-only rescan, at most every 30 s. */
+    strcpy(games[0].id,"PPSA00001"); strcpy(games[1].id,"PPSA00002");
+    time_t last=0;
+    assert(!refresh_catalog(100,&last) && !last && find_game("Game C")<0);
+    atomic_store(&catalog_miss,1);
+    assert(refresh_catalog(100,&last)==1 && game_count==3 && last==100);
+    assert(find_game("Game C")==2 && find_game("Game A")==0 && find_game("Game B")==1);
+    atomic_store(&catalog_miss,1);
+    assert(!refresh_catalog(110,&last) && atomic_load(&catalog_miss));
+    assert(!refresh_catalog(130,&last) && game_count==3 && !atomic_load(&catalog_miss) && last==130);
+    game_count=2;
     for (int i=0;i<2;i++) { atomic_store(&cache[i].state,2); atomic_store(&cache[i].revision,1);
         strcpy(cache[i].label,"Main Story: 1h 00m\nMain + Extra: 2h 00m\nCompletionist: 3h 00m"); }
     unsigned char title_node[208]={0}, node[208]={0}, row_node[208]={0}, icon[208]={0}, tip[208]={0};
