@@ -46,7 +46,24 @@ int main(void) {
     assert(root);
     cJSON *terms = cJSON_GetObjectItemCaseSensitive(root, "searchTerms");
     assert(cJSON_GetArraySize(terms) == 3);
-    assert(!strcmp(cJSON_GetArrayItem(terms, 1)->valuestring, "\"Quoted\""));
+    assert(!strcmp(cJSON_GetArrayItem(terms, 1)->valuestring, "Quoted"));
+    cJSON_Delete(root);
+    free(body);
+    /* Punctuation separates words; apostrophes and non-ASCII bytes stay. */
+    body = hltb_search_body("Demon Slayer -Kimetsu no Yaiba- The Hinokami Chronicles 2");
+    root = cJSON_Parse(body);
+    terms = cJSON_GetObjectItemCaseSensitive(root, "searchTerms");
+    assert(cJSON_GetArraySize(terms) == 9);
+    assert(!strcmp(cJSON_GetArrayItem(terms, 2)->valuestring, "Kimetsu"));
+    assert(!strcmp(cJSON_GetArrayItem(terms, 4)->valuestring, "Yaiba"));
+    cJSON_Delete(root);
+    free(body);
+    body = hltb_search_body("Marvel's Spider-Man: Pokémon");
+    root = cJSON_Parse(body);
+    terms = cJSON_GetObjectItemCaseSensitive(root, "searchTerms");
+    assert(cJSON_GetArraySize(terms) == 4);
+    assert(!strcmp(cJSON_GetArrayItem(terms, 0)->valuestring, "Marvel's"));
+    assert(!strcmp(cJSON_GetArrayItem(terms, 3)->valuestring, "Pokémon"));
     cJSON_Delete(root);
     free(body);
     body = hltb_search_body("The Last Guardian™");

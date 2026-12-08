@@ -106,7 +106,10 @@ char *hltb_search_body(const char *title) {
             p += 3;
             continue;
         }
-        copy[copied++] = (char)*p++;
+        /* HLTB finds nothing for words with punctuation attached ("-Kimetsu",
+         * "Yaiba-"), so ASCII punctuation separates words; apostrophes stay. */
+        copy[copied++] = *p < 128 && ispunct(*p) && *p != '\'' ? ' ' : (char)*p;
+        p++;
     }
     copy[copied] = 0;
     char *state = NULL;
