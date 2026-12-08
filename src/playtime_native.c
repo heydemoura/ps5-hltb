@@ -76,6 +76,8 @@ static struct hltb_game games[HLTB_CATALOG_MAX];
 static _Atomic size_t game_count;
 /* Set by the UI thread when a selected title is not in the catalog. */
 static atomic_int catalog_miss;
+/* Set by the worker after a rescan appends entries. */
+static atomic_int catalog_grew;
 #define HLTB_RESCAN_SECONDS 30
 struct cache {
     atomic_int state;
@@ -149,8 +151,10 @@ static size_t refresh_catalog(time_t now, time_t *last) {
         games[n++] = scan[i];
         added++;
     }
-    if (added)
+    if (added) {
         atomic_store_explicit(&game_count, n, memory_order_release);
+        atomic_store_explicit(&catalog_grew, 1, memory_order_release);
+    }
     log_event("catalog rescan found=%zu added=%zu total=%zu\n", found, added, n);
     return added;
 }
@@ -717,6 +721,25 @@ static void update_hook(void *app) {
         selected_index = -1;
         atomic_store_explicit(&requested_index, -1, memory_order_release);
         return;
+    }
+    /* A rescan may have added the highlighted game: resolve the retained title again. */
+    if (selected_index < 0 && selected_title_handle &&
+        atomic_exchange_explicit(&catalog_grew, 0, memory_order_acq_rel)) {
+        void *label = mono_gchandle_get_target(selected_title_handle);
+        void *text = label && !is_disposed(label) ? invoke(label_display, label, NULL) : NULL;
+        char *s = text ? mono_string_to_utf8(text) : NULL;
+        int index = s ? find_game(s) : -1;
+        if (s)
+            mono_free(s);
+        if (index >= 0) {
+            log_event("selection from=-1 to=%d after rescan generation=%u\n", index,
+                      selection_generation + 1);
+            selected_index = index;
+            selected_frame = frame;
+            selection_generation++;
+            switches++;
+            atomic_store_explicit(&requested_index, index, memory_order_release);
+        }
     }
     if (active.source && active_generation != selection_generation)
         clear_tracked(&active);

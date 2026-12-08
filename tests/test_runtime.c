@@ -168,11 +168,12 @@ int main(void) {
     time_t last=0;
     assert(!refresh_catalog(100,&last) && !last && find_game("Game C")<0);
     atomic_store(&catalog_miss,1);
-    assert(refresh_catalog(100,&last)==1 && game_count==3 && last==100);
+    assert(refresh_catalog(100,&last)==1 && game_count==3 && last==100 && atomic_load(&catalog_grew));
     assert(find_game("Game C")==2 && find_game("Game A")==0 && find_game("Game B")==1);
-    atomic_store(&catalog_miss,1);
+    atomic_store(&catalog_miss,1); atomic_store(&catalog_grew,0);
     assert(!refresh_catalog(110,&last) && atomic_load(&catalog_miss));
     assert(!refresh_catalog(130,&last) && game_count==3 && !atomic_load(&catalog_miss) && last==130);
+    assert(!atomic_load(&catalog_grew)); /* Nothing new: no re-resolve. */
     game_count=2;
     for (int i=0;i<2;i++) { atomic_store(&cache[i].state,2); atomic_store(&cache[i].revision,1);
         strcpy(cache[i].label,"Main Story: 1h 00m\nMain + Extra: 2h 00m\nCompletionist: 3h 00m"); }
@@ -298,6 +299,22 @@ int main(void) {
         assert(!handle_count && !live_handles && !common.child);
         assert(panels_created==panels_removed);
     }
+    /* A highlighted game missing from the catalog is looked up once a rescan adds it,
+     * without another title update. */
+    on=true;
+    for(int j=0;j<6;j++) update_hook(NULL);
+    game_count=2; atomic_store(&catalog_miss,0); atomic_store(&catalog_grew,0);
+    atomic_store(&requested_index,-1);
+    title.text="Game C";
+    text_hook(title_node,&title);
+    assert(selected_index<0 && atomic_load(&catalog_miss) && atomic_load(&requested_index)<0);
+    time_t rescan_last=0;
+    assert(refresh_catalog(1000,&rescan_last)==1 && game_count==3);
+    update_hook(NULL);
+    assert(selected_index==2 && atomic_load(&requested_index)==2 && !atomic_load(&catalog_grew));
+    on=false;
+    for(int j=0;j<6;j++) update_hook(NULL);
+    assert(!handle_count && !live_handles);
     for(unsigned i=0;i<object_count;i++) { assert(allocated[i]->disposed); free(allocated[i]); }
     printf("2000 game switches, 100000 coalesced events, foreign-thread rejection and cleanup passed (peak handles=%u)\n",peak_handles);
 }
