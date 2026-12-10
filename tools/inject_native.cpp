@@ -16,6 +16,9 @@
 extern "C" {
 #include "pt.h"
 int hltb_export_catalog(void);
+#ifdef HLTB_NATIVE_WATCHER
+void hltb_watcher_run(pid_t shellui_pid);
+#endif
 }
 #ifdef HLTB_RENDER_PROBE
 #include "render_probe_blob.h"
@@ -291,6 +294,10 @@ int main() {
     }
     std::fclose(enabled);
     std::puts("HowLongToBeat native annotations enabled");
+    std::fflush(stdout);
+#ifdef HLTB_NATIVE_WATCHER
+    hltb_watcher_run(pid);
+#endif
 #else
     std::puts("Native observer online; rendering remains disabled for inspection");
 #endif

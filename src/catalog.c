@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
 static unsigned char *read_file(const char *path, size_t *size) {
     FILE *f = fopen(path, "rb");
     if (!f)
@@ -24,20 +25,21 @@ static unsigned char *read_file(const char *path, size_t *size) {
         fclose(f);
         return NULL;
     }
-    if (fread(b, 1, len, f) != (size_t)len) {
+    if (fread(b, 1, (size_t)len, f) != (size_t)len) {
         free(b);
         fclose(f);
         return NULL;
     }
     fclose(f);
     b[len] = 0;
-    *size = len;
+    *size = (size_t)len;
     return b;
 }
 static uint32_t le32(const unsigned char *b) {
     return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
 }
 static uint16_t le16(const unsigned char *b) { return (uint16_t)b[0] | (uint16_t)b[1] << 8; }
+
 /* Parse PS4 SFO with bounds checks; never write console metadata. */
 static int sfo_title(const unsigned char *b, size_t len, char *out, size_t cap) {
     if (len < 20 || memcmp(b, "\0PSF", 4))
@@ -60,6 +62,7 @@ static int sfo_title(const unsigned char *b, size_t len, char *out, size_t cap) 
     }
     return -1;
 }
+
 size_t hltb_catalog_load(struct hltb_game *games, size_t cap) {
     const char *roots[] = {"/user/appmeta", "/system_data/priv/appmeta"};
     size_t count = 0;
@@ -79,6 +82,7 @@ size_t hltb_catalog_load(struct hltb_game *games, size_t cap) {
             if (i < count)
                 continue;
             char path[256], title[512] = {0};
+            uint64_t concept_id = 0;
             size_t len = 0;
             snprintf(path, sizeof path, "%s/%.9s/param.json", roots[r], e->d_name);
             unsigned char *b = read_file(path, &len);
@@ -88,8 +92,20 @@ size_t hltb_catalog_load(struct hltb_game *games, size_t cap) {
                 cJSON *params = cJSON_GetObjectItemCaseSensitive(json, "localizedParameters");
                 cJSON *en = cJSON_GetObjectItemCaseSensitive(params, "en-US");
                 cJSON *t = cJSON_GetObjectItemCaseSensitive(en, "titleName");
+                if (!cJSON_IsString(t)) {
+                    cJSON *def = cJSON_GetObjectItemCaseSensitive(params, "defaultLanguage");
+                    cJSON *dl = cJSON_IsString(def)
+                                    ? cJSON_GetObjectItemCaseSensitive(params, def->valuestring)
+                                    : NULL;
+                    t = cJSON_GetObjectItemCaseSensitive(dl, "titleName");
+                }
                 if (cJSON_IsString(t) && strlen(t->valuestring) < sizeof title)
                     strcpy(title, t->valuestring);
+                cJSON *cid = cJSON_GetObjectItemCaseSensitive(json, "conceptId");
+                if (cJSON_IsString(cid))
+                    concept_id = (uint64_t)strtoull(cid->valuestring, NULL, 10);
+                else if (cJSON_IsNumber(cid) && cid->valuedouble > 0)
+                    concept_id = (uint64_t)cid->valuedouble;
                 cJSON_Delete(json);
             }
             if (!*title) {
@@ -101,12 +117,14 @@ size_t hltb_catalog_load(struct hltb_game *games, size_t cap) {
                 }
             }
             if (*title) {
+                memset(&games[count], 0, sizeof games[count]);
                 strcpy(games[count].id, e->d_name);
+                games[count].concept_id = concept_id;
                 strcpy(games[count].title, title);
                 count++;
             }
         }
         closedir(d);
     }
-    return count;
+    return hltb_catalog_enrich_appdb("/system_data/priv/mms/app.db", games, count, cap);
 }

@@ -50,7 +50,7 @@ build/inject-probe.elf: tools/inject_probe.cpp $(LOADER)/stable_shellui_injector
 inject-probe: build/inject-probe.elf
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $<
 
-build/catalog-probe.elf: tools/catalog_probe.c src/catalog.c third_party/cJSON/cJSON.c src/catalog.h
+build/catalog-probe.elf: tools/catalog_probe.c src/catalog.c src/catalog_appdb.c third_party/cJSON/cJSON.c src/catalog.h
 	$(CC) $(CFLAGS) -Isrc -Ithird_party/cJSON -o $@ $(filter %.c,$^)
 
 build/shell_trace.elf: src/shell_trace.c src/trace_protocol.h
@@ -72,14 +72,14 @@ build:
 	mkdir -p build
 build/shell_probe.elf build/shell_trace.elf build/loader-bridge.o build/loader-pt.o build/catalog-probe.elf: | build
 
-NATIVE_SOURCES := src/cache.c src/playtime_native.c src/catalog.c src/catalog_snapshot.c src/hltb.c src/http_ps5.c third_party/cJSON/cJSON.c
+NATIVE_SOURCES := src/cache.c src/playtime_native.c src/catalog.c src/catalog_appdb.c src/catalog_snapshot.c src/hltb.c src/http_ps5.c third_party/cJSON/cJSON.c
 build/shell_native.elf: $(NATIVE_SOURCES) src/native_protocol.h src/root_ca.h src/cache.h src/hltb.h src/catalog.h | build
 	$(CC) -shared -Wl,--unresolved-symbols=ignore-all -nostartfiles -nodefaultlibs -fPIC -fno-stack-protector -O2 -Wno-unreachable-code-generic-assoc -Isrc -Ithird_party/cJSON -Wl,-e,elf_main -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,now -o $@ $(NATIVE_SOURCES) -lkernel_sys -lSceLibcInternal -lSceNet -lSceSsl -lSceHttp2
 build/shell_native_blob.h: build/shell_native.elf
 	python3 -c 'from pathlib import Path; b=Path("$<").read_bytes(); Path("$@").write_text("static const unsigned char shell_native_blob[]={"+",".join(map(str,b))+"};\n")'
-build/inject-native.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/catalog-native.o build/catalog-snapshot.o build/cjson-native.o build/shell_native_blob.h src/native_protocol.h
+build/inject-native.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/catalog-native.o build/catalog-appdb.o build/catalog-snapshot.o build/cjson-native.o build/shell_native_blob.h src/native_protocol.h
 	$(CXX) -std=c++20 -O2 -Isrc -Ibuild -I$(LOADER) -I$(SHSRV) -o $@ $(filter %.cpp %.o,$^)
-build/remove-native.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/catalog-native.o build/catalog-snapshot.o build/cjson-native.o build/shell_native_blob.h src/native_protocol.h
+build/remove-native.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/catalog-native.o build/catalog-appdb.o build/catalog-snapshot.o build/cjson-native.o build/shell_native_blob.h src/native_protocol.h
 	$(CXX) -DHLTB_NATIVE_REMOVE -std=c++20 -O2 -Isrc -Ibuild -I$(LOADER) -I$(SHSRV) -o $@ $(filter %.cpp %.o,$^)
 inject-native: build/inject-native.elf
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $<
@@ -87,22 +87,32 @@ inject-native: build/inject-native.elf
 remove-native: build/remove-native.elf
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $<
 
-build/retry-native.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/catalog-native.o build/catalog-snapshot.o build/cjson-native.o build/shell_native_blob.h src/native_protocol.h
+build/retry-native.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/catalog-native.o build/catalog-appdb.o build/catalog-snapshot.o build/cjson-native.o build/shell_native_blob.h src/native_protocol.h
 	$(CXX) -DHLTB_NATIVE_RETRY -std=c++20 -O2 -Isrc -Ibuild -I$(LOADER) -I$(SHSRV) -o $@ $(filter %.cpp %.o,$^)
 retry-native: build/retry-native.elf
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $<
 
 build/catalog-export.o: tools/export_catalog.c src/catalog.h | build
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
+build/watcher.o: tools/watcher.c src/catalog.h src/cache.h src/hltb.h | build
+	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
+build/hltb-native.o: src/hltb.c src/hltb.h | build
+	$(CC) $(CFLAGS) -Isrc -Ithird_party/cJSON -c -o $@ $<
+build/http-native.o: src/http_ps5.c src/hltb.h src/root_ca.h | build
+	$(CC) $(CFLAGS) -Isrc -Ithird_party/cJSON -c -o $@ $<
+build/cache-native.o: src/cache.c src/cache.h src/hltb.h | build
+	$(CC) $(CFLAGS) -Isrc -Ithird_party/cJSON -c -o $@ $<
 build/catalog-native.o: src/catalog.c src/catalog.h | build
 	$(CC) $(CFLAGS) -Isrc -Ithird_party/cJSON -c -o $@ $<
+build/catalog-appdb.o: src/catalog_appdb.c src/catalog.h | build
+	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 build/catalog-snapshot.o: src/catalog_snapshot.c src/catalog.h | build
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 build/cjson-native.o: third_party/cJSON/cJSON.c third_party/cJSON/cJSON.h | build
 	$(CC) $(CFLAGS) -Ithird_party/cJSON -c -o $@ $<
 
-build/replace-native.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/catalog-native.o build/catalog-snapshot.o build/cjson-native.o build/shell_native_blob.h src/native_protocol.h
-	$(CXX) -DHLTB_NATIVE_REPLACE -std=c++20 -O2 -Isrc -Ibuild -I$(LOADER) -I$(SHSRV) -o $@ $(filter %.cpp %.o,$^)
+build/replace-native.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/watcher.o build/catalog-native.o build/catalog-appdb.o build/catalog-snapshot.o build/cjson-native.o build/hltb-native.o build/http-native.o build/cache-native.o build/shell_native_blob.h src/native_protocol.h
+	$(CXX) -DHLTB_NATIVE_REPLACE -DHLTB_NATIVE_AUTOSTART -DHLTB_NATIVE_WATCHER -std=c++20 -O2 -Isrc -Ibuild -I$(LOADER) -I$(SHSRV) -o $@ $(filter %.cpp %.o,$^) -lSceNet -lSceSsl -lSceHttp2
 replace-native: build/remove-native.elf build/replace-native.elf
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) build/remove-native.elf
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) build/replace-native.elf
@@ -117,11 +127,11 @@ disable-native: build/disable-native.elf
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $<
 
 
-# Main deliverable: one ELF injects the renderer and enables annotations.
-build/hltb.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/catalog-native.o build/catalog-snapshot.o build/cjson-native.o build/shell_native_blob.h src/native_protocol.h
-	$(CXX) -DHLTB_NATIVE_AUTOSTART -std=c++20 -O2 -Isrc -Ibuild -I$(LOADER) -I$(SHSRV) -o $@ $(filter %.cpp %.o,$^)
+# Main deliverable: one ELF injects the renderer, enables annotations, and keeps cache/catalog fresh.
+build/hltb.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/watcher.o build/catalog-native.o build/catalog-appdb.o build/catalog-snapshot.o build/cjson-native.o build/hltb-native.o build/http-native.o build/cache-native.o build/shell_native_blob.h src/native_protocol.h
+	$(CXX) -DHLTB_NATIVE_AUTOSTART -DHLTB_NATIVE_WATCHER -std=c++20 -O2 -Isrc -Ibuild -I$(LOADER) -I$(SHSRV) -o $@ $(filter %.cpp %.o,$^) -lSceNet -lSceSsl -lSceHttp2
 
-build/test-storage: tests/test_storage.c src/cache.c src/hltb.c src/catalog_snapshot.c third_party/cJSON/cJSON.c src/cache.h src/catalog.h src/hltb.h | build
+build/test-storage: tests/test_storage.c src/cache.c src/hltb.c src/catalog.c src/catalog_appdb.c src/catalog_snapshot.c third_party/cJSON/cJSON.c src/cache.h src/catalog.h src/hltb.h | build
 	$(HOST_CC) -Wno-deprecated-declarations -Wall -Wextra -Werror -g -fsanitize=address,undefined -DHLTB_CACHE_PATH='"cache.json"' -Isrc -Ithird_party/cJSON -o $@ $(filter %.c,$^)
 
 build/reset-native-marker.elf: tools/control_native.c src/native_protocol.h | build
@@ -150,8 +160,8 @@ inject-render-probe: build/inject-render-probe.elf
 remove-render-probe: build/remove-render-probe.elf
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $<
 
-build/test-runtime: tests/test_runtime.c src/playtime_native.c src/cache.h src/native_protocol.h | build
-	$(HOST_CC) -O1 -Wall -Wextra -Werror -Wno-unused-function -g -fsanitize=address,undefined -Isrc -o $@ tests/test_runtime.c -lpthread
+build/test-runtime: tests/test_runtime.c src/playtime_native.c src/hltb.c third_party/cJSON/cJSON.c src/cache.h src/native_protocol.h | build
+	$(HOST_CC) -Wno-deprecated-declarations -O1 -Wall -Wextra -Werror -Wno-unused-function -g -fsanitize=address,undefined -Isrc -Ithird_party/cJSON -o $@ tests/test_runtime.c src/hltb.c third_party/cJSON/cJSON.c -lpthread
 
 build/test-http: tests/test_http.c src/http_ps5.c src/hltb.c src/hltb.h third_party/cJSON/cJSON.c | build
 	$(HOST_CC) -Wno-deprecated-declarations -Wall -Wextra -Werror -g -fsanitize=address,undefined -Isrc -Ithird_party/cJSON -o $@ tests/test_http.c src/hltb.c third_party/cJSON/cJSON.c

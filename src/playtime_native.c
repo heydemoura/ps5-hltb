@@ -72,10 +72,17 @@ static void log_event(const char *format, ...) {
 }
 
 static struct hltb_game games[HLTB_CATALOG_MAX];
-static size_t game_count;
+/* The worker only appends entries, then publishes the count; readers see whole entries. */
+static _Atomic size_t game_count;
+/* Set by the UI thread when a selected title is not in the catalog. */
+static atomic_int catalog_miss;
+/* Set by the worker after a rescan appends entries. */
+static atomic_int catalog_grew;
+#define HLTB_RESCAN_SECONDS 30
 struct cache {
     atomic_int state;
     atomic_long expires;
+    atomic_long retry_after;
     atomic_uint revision;
     char label[320];
 };
@@ -84,7 +91,9 @@ static pthread_mutex_t cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int enabled, frames;
 static int parent_off, root_off, disposed_off, span_off, test_off, children_off;
 static int span_id_off, span_outer_off, span_inner_off;
-static Method *label_display;
+static Class *img_box_class, *img_mat_class;
+static int img_box_src_off = -1, img_mat_src_off = -1;
+static Method *label_display, *widget_first_child, *widget_next_sibling;
 struct event {
     uint32_t node, label, title;
     int index;
@@ -93,9 +102,11 @@ struct event {
 /* UI-owned latest-value mailbox: never retain a queue of obsolete game trees. */
 static struct event pending;
 static unsigned selection_generation, pending_generation;
-static int selected_index = -1;
+static int selected_index = -1, selected_by_text;
 static uint32_t selected_root_handle, selected_title_handle, selected_title_node_handle;
-static unsigned selected_frame;
+static uint32_t selected_origin_handle;
+static uint32_t hub_probe_node, hub_probe_label;
+static unsigned selected_frame, hub_probe_frame;
 static atomic_uintptr_t ui_thread;
 static atomic_int requested_index = -1;
 static unsigned switches, panels_created, panels_removed, events_coalesced;
@@ -118,11 +129,120 @@ static void clear_pending(void) {
     release(pending.title);
     memset(&pending, 0, sizeof pending);
 }
+static void clear_hub_probe(void) {
+    release(hub_probe_node);
+    release(hub_probe_label);
+    hub_probe_node = hub_probe_label = 0;
+}
 static int find_game(const char *s) {
-    for (size_t i = 0; i < game_count; i++)
-        if (!strcmp(s, games[i].title))
+    if (!s || !*s)
+        return -1;
+    size_t n = atomic_load_explicit(&game_count, memory_order_acquire);
+    for (size_t i = 0; i < n; i++)
+        if (!strcmp(s, games[i].title) || (*games[i].alias && !strcmp(s, games[i].alias)))
+            return (int)i;
+    char wanted[512], norm[512];
+    hltb_normalize(s, wanted, sizeof wanted);
+    if (!*wanted)
+        return -1;
+    for (size_t i = 0; i < n; i++) {
+        hltb_normalize(games[i].title, norm, sizeof norm);
+        if (!strcmp(wanted, norm))
+            return (int)i;
+        if (*games[i].alias) {
+            hltb_normalize(games[i].alias, norm, sizeof norm);
+            if (!strcmp(wanted, norm))
+                return (int)i;
+        }
+    }
+    return -1;
+}
+static int find_game_by_concept(uint64_t cid) {
+    if (!cid)
+        return -1;
+    size_t n = atomic_load_explicit(&game_count, memory_order_acquire);
+    for (size_t i = 0; i < n; i++)
+        if (games[i].concept_id == cid)
             return (int)i;
     return -1;
+}
+static int find_game_by_id(const char *id) {
+    if (!id || !*id)
+        return -1;
+    size_t n = atomic_load_explicit(&game_count, memory_order_acquire);
+    for (size_t i = 0; i < n; i++)
+        if (!strcmp(games[i].id, id))
+            return (int)i;
+    return -1;
+}
+static int extract_game_from_uri(const char *s, uint64_t *out_cid, char out_id[16]) {
+    *out_cid = 0;
+    out_id[0] = 0;
+    if (!s)
+        return 0;
+    const char *p = strstr(s, "/conceptmeta/");
+    if (p) {
+        p += 13;
+        uint64_t cid = 0;
+        size_t digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 19) {
+            cid = cid * 10 + (uint64_t)(*p - '0');
+            p++;
+            digits++;
+        }
+        if (digits > 0 && *p == '/' && cid > 0) {
+            *out_cid = cid;
+            return 1;
+        }
+    }
+    const char *prefixes[] = {"/appmeta/", "/app/"};
+    for (size_t k = 0; k < 2; k++) {
+        p = strstr(s, prefixes[k]);
+        if (!p)
+            continue;
+        p += strlen(prefixes[k]);
+        if ((!memcmp(p, "PPSA", 4) || !memcmp(p, "CUSA", 4)) && p[4] >= '0' && p[4] <= '9' &&
+            p[5] >= '0' && p[5] <= '9' && p[6] >= '0' && p[6] <= '9' && p[7] >= '0' &&
+            p[7] <= '9' && p[8] >= '0' && p[8] <= '9' &&
+            (p[9] == '/' || p[9] == '"' || p[9] == 0)) {
+            memcpy(out_id, p, 9);
+            out_id[9] = 0;
+            return 2;
+        }
+    }
+    return 0;
+}
+static size_t merge_catalog_entries(const struct hltb_game *scan, size_t found) {
+    size_t n = atomic_load_explicit(&game_count, memory_order_relaxed), added = 0;
+    for (size_t i = 0; i < found && n < HLTB_CATALOG_MAX; i++) {
+        size_t j = 0;
+        while (j < n && strcmp(games[j].id, scan[i].id))
+            j++;
+        if (j < n)
+            continue;
+        games[n++] = scan[i];
+        added++;
+    }
+    if (added) {
+        atomic_store_explicit(&game_count, n, memory_order_release);
+        atomic_store_explicit(&catalog_grew, 1, memory_order_release);
+    }
+    return added;
+}
+/* Games installed after the payload started are missing from the startup
+ * catalog. Reload the privileged snapshot when updated, or fall back to
+ * hltb_catalog_load on a miss; append-only keeps existing indexes valid. */
+static size_t refresh_catalog(time_t now, time_t *last) {
+    static struct hltb_game scan[HLTB_CATALOG_MAX];
+    if (now - *last < HLTB_RESCAN_SECONDS ||
+        !atomic_exchange_explicit(&catalog_miss, 0, memory_order_acq_rel))
+        return 0;
+    *last = now;
+    size_t found = hltb_catalog_load(scan, HLTB_CATALOG_MAX);
+    size_t added = merge_catalog_entries(scan, found);
+    size_t n = atomic_load_explicit(&game_count, memory_order_relaxed);
+    log_event("catalog rescan found=%zu added=%zu total=%zu\n", found, added, n);
+    return added;
 }
 static int string_is(void *str, const char *s) {
     char *value = str ? mono_string_to_utf8(str) : NULL;
@@ -197,6 +317,28 @@ static void *invoke(Method *method, void *obj, void **args) {
         log_event("managed exception method=%p\n", method);
     return exception ? NULL : result;
 }
+static void select_game(int index, void *node, void *label, void *root, int by_text,
+                        unsigned frame) {
+    if (index != selected_index || !selected_title_handle ||
+        mono_gchandle_get_target(selected_title_handle) != label || !selected_root_handle ||
+        mono_gchandle_get_target(selected_root_handle) != root) {
+        log_event("selection from=%d to=%d via=%s generation=%u\n", selected_index, index,
+                  by_text ? "text" : "image", selection_generation + 1);
+        clear_pending();
+        release(selected_title_handle);
+        release(selected_title_node_handle);
+        release(selected_root_handle);
+        selected_title_handle = retain(label);
+        selected_title_node_handle = retain(node);
+        selected_frame = frame;
+        selected_root_handle = retain(root);
+        selected_index = index;
+        selected_by_text = by_text;
+        selection_generation++;
+        switches++;
+        atomic_store_explicit(&requested_index, index, memory_order_release);
+    }
+}
 static void text_hook(void *node, void *label) {
     /* Reject other threads before reading or retaining any managed UI state.
      * Application.Update establishes ownership before observation starts. */
@@ -209,30 +351,27 @@ static void text_hook(void *node, void *label) {
     hltb_native_text_original(node, label);
     if (!node_handle || !label_handle)
         goto done;
-    if (string_is(ptr(node, test_off), "post-cover-concept-name")) {
+    void *test_id = ptr(node, test_off);
+    if (string_is(test_id, "post-cover-concept-name")) {
         void *text = invoke(label_display, label, NULL);
         char *s = text ? mono_string_to_utf8(text) : NULL;
         int index = s ? find_game(s) : -1;
+        if (s && index < 0)
+            atomic_store_explicit(&catalog_miss, 1, memory_order_release);
         if (s)
             mono_free(s);
-        void *root = ptr(node, root_off);
-        if (index != selected_index || !selected_title_handle ||
-            mono_gchandle_get_target(selected_title_handle) != label ||
-            !selected_root_handle || mono_gchandle_get_target(selected_root_handle) != root) {
-            log_event("selection from=%d to=%d generation=%u\n", selected_index, index, selection_generation + 1);
-            clear_pending();
-            release(selected_title_handle);
-            release(selected_title_node_handle);
-            release(selected_root_handle);
-            selected_title_handle = retain(label);
-            selected_title_node_handle = retain(node);
-            selected_frame = (unsigned)atomic_load_explicit(&frames, memory_order_relaxed);
-            selected_root_handle = retain(root);
-            selected_index = index;
-            selection_generation++;
-            switches++;
-            atomic_store_explicit(&requested_index, index, memory_order_release);
-        }
+        clear_hub_probe();
+        select_game(index, node, label, ptr(node, root_off), 1,
+                    (unsigned)atomic_load_explicit(&frames, memory_order_relaxed));
+    } else if (string_is(test_id, "sub-text-1")) {
+        /* Logo-art games omit post-cover-concept-name; sub-text-1 fires on every
+         * Game Hub switch and lets update_hook read the logo/cover asset URI. */
+        clear_hub_probe();
+        hub_probe_node = retain(node);
+        hub_probe_label = retain(label);
+        hub_probe_frame = (unsigned)atomic_load_explicit(&frames, memory_order_relaxed);
+        if (!hub_probe_node || !hub_probe_label)
+            clear_hub_probe();
     }
     if (selected_index < 0 || !selected_root_handle ||
         mono_gchandle_get_target(selected_root_handle) != ptr(node, root_off) || !is_playtime(node))
@@ -663,6 +802,134 @@ fail:
     t->rendered = -1;
     log_event("sibling annotation construction failed; waiting for native update\n");
 }
+static uint32_t widget_scene_root(void *widget) {
+    if (!widget || is_disposed(widget))
+        return 0;
+    void *scene = NULL, *root = NULL;
+    if (!call(get_scene, widget, NULL, &scene) || !scene)
+        return 0;
+    uint32_t sh = retain(scene);
+    if (!sh)
+        return 0;
+    uint32_t rh = (call(get_scene_root, scene, NULL, &root) && root && !is_disposed(root))
+                      ? retain(root)
+                      : 0;
+    release(sh);
+    return rh;
+}
+static int find_hub_game_walk(void *w, int depth, int *budget, int *saw_asset) {
+    if (!w || depth > 24 || --*budget < 0 || is_disposed(w))
+        return -1;
+    Class *c = mono_object_get_class(w);
+    int off = -1;
+    if (img_box_class && c == img_box_class)
+        off = img_box_src_off;
+    else if (img_mat_class && c == img_mat_class)
+        off = img_mat_src_off;
+    if (off >= 16 && native_visible(w)) {
+        void *src_obj = ptr(w, off);
+        if (src_obj) {
+            uint32_t sh = retain(src_obj);
+            if (sh) {
+                Method *ts = method_inherited(mono_object_get_class(src_obj), "ToString", 0);
+                void *str = NULL;
+                int found = -1;
+                if (ts && call(ts, src_obj, NULL, &str) && str) {
+                    char *s = mono_string_to_utf8(str);
+                    if (s) {
+                        uint64_t cid = 0;
+                        char gid[16];
+                        int kind = extract_game_from_uri(s, &cid, gid);
+                        if (kind == 1) {
+                            *saw_asset = 1;
+                            found = find_game_by_concept(cid);
+                        } else if (kind == 2) {
+                            *saw_asset = 1;
+                            found = find_game_by_id(gid);
+                        }
+                        mono_free(s);
+                    }
+                }
+                release(sh);
+                if (found >= 0)
+                    return found;
+            }
+        }
+    }
+    if (!widget_first_child || !widget_next_sibling)
+        return -1;
+    void *child = NULL;
+    if (call(widget_first_child, w, NULL, &child)) {
+        while (child && *budget > 0) {
+            uint32_t ch = retain(child);
+            if (!ch)
+                break;
+            int found = find_hub_game_walk(child, depth + 1, budget, saw_asset);
+            void *next = NULL;
+            if (found < 0)
+                (void)call(widget_next_sibling, child, NULL, &next);
+            release(ch);
+            if (found >= 0)
+                return found;
+            child = next;
+        }
+    }
+    return -1;
+}
+static int resolve_game_from_widget_scene(void *widget, int *saw_asset) {
+    *saw_asset = 0;
+    if (!widget_first_child || !widget_next_sibling || (!img_box_class && !img_mat_class))
+        return -1;
+    uint32_t rh = widget_scene_root(widget);
+    if (!rh)
+        return -1;
+    int budget = 256;
+    int index = find_hub_game_walk(mono_gchandle_get_target(rh), 0, &budget, saw_asset);
+    release(rh);
+    return index;
+}
+static void process_hub_probe(unsigned frame) {
+    if (!hub_probe_label || !hub_probe_node || frame - hub_probe_frame < 4)
+        return;
+    uint32_t nh = hub_probe_node, lh = hub_probe_label;
+    hub_probe_node = hub_probe_label = 0;
+    void *node = mono_gchandle_get_target(nh);
+    void *label = mono_gchandle_get_target(lh);
+    if (!node || *(unsigned char *)((char *)node + disposed_off) || is_disposed(label))
+        goto done;
+    uint32_t origin_h = widget_scene_root(label);
+    if (!origin_h)
+        goto done;
+    void *origin = mono_gchandle_get_target(origin_h);
+    int saw_asset = 0, budget = 256;
+    int index = (widget_first_child && widget_next_sibling && (img_box_class || img_mat_class))
+                    ? find_hub_game_walk(origin, 0, &budget, &saw_asset)
+                    : -1;
+    /* Only keep a prior text-matched selection on the same scene when the walk
+     * found no logo/cover asset (e.g. ASTRO BOT firing sub-text-1 right after
+     * post-cover-concept-name). If a logo asset was found, always switch to it. */
+    if (index < 0 && !saw_asset && selected_by_text && selected_title_handle) {
+        uint32_t sel_origin_h = widget_scene_root(mono_gchandle_get_target(selected_title_handle));
+        int same = sel_origin_h && mono_gchandle_get_target(sel_origin_h) == origin;
+        release(sel_origin_h);
+        if (same) {
+            release(origin_h);
+            goto done;
+        }
+    }
+    release(origin_h);
+    if (index >= 0) {
+        select_game(index, node, label, ptr(node, root_off), 0, frame);
+    } else if (saw_asset) {
+        atomic_store_explicit(&catalog_miss, 1, memory_order_release);
+        select_game(-1, node, label, ptr(node, root_off), 0, frame);
+    } else if (selected_index >= 0) {
+        select_game(-1, node, label, ptr(node, root_off), 0, frame);
+    }
+done:
+    release(nh);
+    release(lh);
+}
 static void update_hook(void *app) {
     uintptr_t thread = (uintptr_t)pthread_self(), unset = 0;
     atomic_compare_exchange_strong_explicit(&ui_thread, &unset, thread,
@@ -677,14 +944,43 @@ static void update_hook(void *app) {
                               memory_order_release);
     if (!atomic_load_explicit(&enabled, memory_order_acquire)) {
         clear_pending();
+        clear_hub_probe();
         clear_tracked(&active);
         release(selected_root_handle);
         release(selected_title_handle);
         release(selected_title_node_handle);
         selected_root_handle = selected_title_handle = selected_title_node_handle = 0;
         selected_index = -1;
+        selected_by_text = 0;
         atomic_store_explicit(&requested_index, -1, memory_order_release);
         return;
+    }
+    process_hub_probe(frame);
+    /* A rescan may have added the highlighted game: resolve the retained title or scene again. */
+    if (selected_index < 0 && selected_title_handle &&
+        atomic_exchange_explicit(&catalog_grew, 0, memory_order_acq_rel)) {
+        void *label = mono_gchandle_get_target(selected_title_handle);
+        int index = -1;
+        if (label && !is_disposed(label)) {
+            void *text = invoke(label_display, label, NULL);
+            char *s = text ? mono_string_to_utf8(text) : NULL;
+            index = s ? find_game(s) : -1;
+            if (s)
+                mono_free(s);
+            if (index < 0) {
+                int saw_asset = 0;
+                index = resolve_game_from_widget_scene(label, &saw_asset);
+            }
+        }
+        if (index >= 0) {
+            log_event("selection from=-1 to=%d after rescan generation=%u\n", index,
+                      selection_generation + 1);
+            selected_index = index;
+            selected_frame = frame;
+            selection_generation++;
+            switches++;
+            atomic_store_explicit(&requested_index, index, memory_order_release);
+        }
     }
     if (active.source && active_generation != selection_generation)
         clear_tracked(&active);
@@ -793,6 +1089,8 @@ static int setup_widgets(Image *image) {
     set_radius = method_inherited(panel_class, "set_BorderRadius", 1);
     if (!set_background || !set_radius)
         return 0;
+    widget_first_child = method_inherited(label_class, "get_FirstChild", 0);
+    widget_next_sibling = method_inherited(label_class, "get_NextSibling", 0);
     const char *names[] = {"FontConfig", "Font", "TextColor"};
     for (unsigned n = 0; n < 3; n++) {
         char name[80];
@@ -846,6 +1144,10 @@ __attribute__((visibility("default"), noreturn)) void *elf_main(void *args) {
     Class *base = i ? mono_class_from_name(i, "ReactNative.UIManager", "ReactShadowNode") : NULL;
     if (!raw || !base)
         goto parked;
+    img_box_class = mono_class_from_name(i, "ReactNative.Views.UI3.View", "ReactImageBox");
+    img_mat_class = mono_class_from_name(i, "ReactNative.Views.UI3.View", "ReactImageBaseMat");
+    img_box_src_off = img_box_class ? field_offset(img_box_class, "<Source>k__BackingField") : -1;
+    img_mat_src_off = img_mat_class ? field_offset(img_mat_class, "<Source>k__BackingField") : -1;
     /* Use a plain PUI panel: this widget has no React shadow-node owner. */
     Class *text_base = mono_class_get_parent(raw);
     parent_off = field_offset(base, "_parent");
@@ -887,42 +1189,118 @@ __attribute__((visibility("default"), noreturn)) void *elf_main(void *args) {
     mono_thread_detach(worker_thread);
     worker_thread = NULL;
     int last_request = -1;
-    unsigned stable_ticks = 0;
+    unsigned stable_ticks = 0, sync_ticks = 0;
+    time_t last_rescan = 0, last_cat_mtime = 0, last_cache_mtime = 0;
+    struct stat st;
+    if (!stat("/system_tmp/hltb-catalog.bin", &st))
+        last_cat_mtime = st.st_mtime;
+    if (!stat("/user/hltb/cache.json", &st))
+        last_cache_mtime = st.st_mtime;
     for (;;) {
+        time_t now = time(NULL);
+        if (++sync_ticks >= 50 || atomic_load_explicit(&catalog_miss, memory_order_acquire)) {
+            sync_ticks = 0;
+            if (!stat("/system_tmp/hltb-catalog.bin", &st) && st.st_mtime != last_cat_mtime) {
+                static struct hltb_game snap[HLTB_CATALOG_MAX];
+                size_t found = hltb_catalog_read("/system_tmp/hltb-catalog.bin", snap,
+                                                 HLTB_CATALOG_MAX);
+                if (found) {
+                    last_cat_mtime = st.st_mtime;
+                    size_t added = merge_catalog_entries(snap, found);
+                    atomic_store_explicit(&catalog_miss, 0, memory_order_release);
+                    log_event("catalog reload found=%zu added=%zu total=%zu\n", found, added,
+                              atomic_load_explicit(&game_count, memory_order_relaxed));
+                }
+            }
+            if (!stat("/user/hltb/cache.json", &st) && st.st_mtime != last_cache_mtime) {
+                last_cache_mtime = st.st_mtime;
+                size_t n = atomic_load_explicit(&game_count, memory_order_acquire);
+                for (size_t k = 0; k < n; k++) {
+                    int cstate = atomic_load_explicit(&cache[k].state, memory_order_acquire);
+                    if (cstate == 1)
+                        continue;
+                    hltb_result r = {0};
+                    time_t exp = 0;
+                    int stale = 0;
+                    char metrics[320];
+                    if (!hltb_cache_read_state(games[k].title, &r, &exp, &stale) &&
+                        !hltb_format_metrics(&r, metrics, sizeof metrics)) {
+                        int changed = cstate != 2;
+                        pthread_mutex_lock(&cache_mutex);
+                        if (strcmp(cache[k].label, metrics)) {
+                            snprintf(cache[k].label, sizeof cache[k].label, "%s", metrics);
+                            changed = 1;
+                        }
+                        pthread_mutex_unlock(&cache_mutex);
+                        atomic_store_explicit(&cache[k].expires, exp, memory_order_release);
+                        if (changed) {
+                            atomic_fetch_add_explicit(&cache[k].revision, 1, memory_order_release);
+                            atomic_store_explicit(&cache[k].state, 2, memory_order_release);
+                        }
+                    }
+                }
+            }
+        }
+        refresh_catalog(now, &last_rescan);
         int index = atomic_load_explicit(&requested_index, memory_order_acquire);
         if (index != last_request) {
             last_request = index;
             stable_ticks = 0;
         }
         /* Coalesce rapid navigation; one worker and at most one lookup in flight.
-         * An in-flight result may fill its cache, but never touches UI objects. */
-        if (index >= 0 && (size_t)index < game_count && ++stable_ticks >= 3 &&
-            (atomic_load_explicit(&cache[index].state, memory_order_acquire) == 0 ||
-             (atomic_load_explicit(&cache[index].state, memory_order_acquire) == 2 &&
-              time(NULL) >= atomic_load_explicit(&cache[index].expires, memory_order_acquire)))) {
-            atomic_store_explicit(&cache[index].state, 1, memory_order_release);
-            hltb_result result = {0};
-            time_t expires = 0;
-            int cached = !hltb_cache_read_until(games[index].title, &result, &expires);
-            int rc = cached ? 0 : hltb_lookup(games[index].title, &result);
-            char metrics[320];
-            if (!rc && !hltb_format_metrics(&result, metrics, sizeof metrics)) {
-                if (!cached) {
-                    int saved = hltb_cache_write(games[index].title, &result);
-                    expires = time(NULL) + HLTB_CACHE_TTL;
-                    log_event("cache write title=%s status=%d\n", games[index].title, saved);
+         * Stale entries (>=7 days) display immediately from cache, then refresh. */
+        size_t total = atomic_load_explicit(&game_count, memory_order_acquire);
+        if (index >= 0 && (size_t)index < total && ++stable_ticks >= 3) {
+            int cstate = atomic_load_explicit(&cache[index].state, memory_order_acquire);
+            int need_load = cstate == 0 ||
+                            (cstate == 2 &&
+                             now >= atomic_load_explicit(&cache[index].expires, memory_order_acquire)) ||
+                            (cstate == 3 &&
+                             now >= atomic_load_explicit(&cache[index].retry_after, memory_order_acquire));
+            if (need_load) {
+                atomic_store_explicit(&cache[index].state, 1, memory_order_release);
+                hltb_result result = {0};
+                time_t expires = 0;
+                int needs_refresh = 0;
+                int cached = !hltb_cache_read_state(games[index].title, &result, &expires,
+                                                    &needs_refresh);
+                char metrics[320];
+                int have_cached = cached && !hltb_format_metrics(&result, metrics, sizeof metrics);
+                if (have_cached) {
+                    pthread_mutex_lock(&cache_mutex);
+                    snprintf(cache[index].label, sizeof cache[index].label, "%s", metrics);
+                    pthread_mutex_unlock(&cache_mutex);
+                    atomic_store_explicit(&cache[index].expires, expires, memory_order_release);
+                    atomic_fetch_add_explicit(&cache[index].revision, 1, memory_order_release);
+                    atomic_store_explicit(&cache[index].state, 2, memory_order_release);
+                    log_event("cache source=file title=%s stale=%d\n", games[index].title,
+                              needs_refresh);
                 }
-                pthread_mutex_lock(&cache_mutex);
-                snprintf(cache[index].label, sizeof cache[index].label, "%s", metrics);
-                pthread_mutex_unlock(&cache_mutex);
-                atomic_store_explicit(&cache[index].expires, expires, memory_order_release);
-                atomic_fetch_add_explicit(&cache[index].revision, 1, memory_order_release);
-                atomic_store_explicit(&cache[index].state, 2, memory_order_release);
-            } else
-                atomic_store_explicit(&cache[index].state, 3, memory_order_release);
-            log_event("cache source=%s title=%s\n", cached ? "file" : "network", games[index].title);
-            log_event("lookup title=%s status=%d seconds=%u frames=%d\n", games[index].title,
-                      rc, result.main_seconds, atomic_load(&frames));
+                if (!have_cached || needs_refresh) {
+                    hltb_result fresh = {0};
+                    int rc = hltb_lookup(games[index].title, &fresh);
+                    if (!rc && !hltb_format_metrics(&fresh, metrics, sizeof metrics)) {
+                        int saved = hltb_cache_write(games[index].title, &fresh);
+                        expires = time(NULL) + HLTB_CACHE_TTL;
+                        log_event("cache write title=%s status=%d\n", games[index].title, saved);
+                        if (!stat("/user/hltb/cache.json", &st))
+                            last_cache_mtime = st.st_mtime;
+                        pthread_mutex_lock(&cache_mutex);
+                        snprintf(cache[index].label, sizeof cache[index].label, "%s", metrics);
+                        pthread_mutex_unlock(&cache_mutex);
+                        atomic_store_explicit(&cache[index].expires, expires, memory_order_release);
+                        atomic_fetch_add_explicit(&cache[index].revision, 1, memory_order_release);
+                        atomic_store_explicit(&cache[index].state, 2, memory_order_release);
+                    } else if (!have_cached) {
+                        atomic_store_explicit(&cache[index].retry_after,
+                                              time(NULL) + (rc > 0 ? 86400 : 300),
+                                              memory_order_release);
+                        atomic_store_explicit(&cache[index].state, 3, memory_order_release);
+                    }
+                    log_event("lookup title=%s status=%d seconds=%u frames=%d\n",
+                              games[index].title, rc, fresh.main_seconds, atomic_load(&frames));
+                }
+            }
         }
         usleep(100000);
     }

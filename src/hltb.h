@@ -8,6 +8,7 @@ typedef struct {
     unsigned extra_seconds, completionist_seconds;
 } hltb_result;
 /* A strict title match avoids silently displaying time for a different game. */
+void hltb_normalize(const char *s, char *out, size_t cap);
 int hltb_parse_result(const char *json, const char *title, hltb_result *result);
 char *hltb_search_body(const char *title);
 int hltb_format_time(unsigned seconds, char *out, size_t size);
