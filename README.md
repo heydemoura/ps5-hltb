@@ -95,7 +95,8 @@ Completionist: 31h 51m
   metrics visible independently of Play Game focus. The existing game title
   and played-time text are preserved.
 - Firmware 12.20 is the only firmware tested. This is an experimental homebrew
-  payload. The resident code lasts until ShellUI restarts or the console reboots.
+  payload. Rest mode restarts ShellUI and drops the resident code; the watcher loads
+  it again once the new ShellUI has been up for 30 seconds. A reboot removes it.
   Loading a duplicate into the same ShellUI is refused.
 
 ## Releases

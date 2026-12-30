@@ -17,7 +17,9 @@ extern "C" {
 #include "pt.h"
 int hltb_export_catalog(void);
 #ifdef HLTB_NATIVE_WATCHER
-void hltb_watcher_run(pid_t shellui_pid);
+int hltb_watcher_run(pid_t shellui_pid);
+pid_t hltb_watcher_next_shellui(pid_t old, pid_t (*find)(void));
+void wlog_printf(const char *fmt, ...);
 #endif
 }
 #ifdef HLTB_RENDER_PROBE
@@ -191,18 +193,18 @@ static bool patch(pid_t pid, const char *path, bool remove) {
     std::fflush(stdout);
     return ok;
 }
-int main() {
+static pid_t find_shellui() {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
     size_t size = 0;
     pid_t pid = 0;
     if (sysctl(mib, 4, nullptr, &size, nullptr, 0))
-        return 1;
+        return 0;
     auto *buf = static_cast<char *>(std::malloc(size));
     if (!buf)
-        return 1;
+        return 0;
     if (sysctl(mib, 4, buf, &size, nullptr, 0)) {
         std::free(buf);
-        return 1;
+        return 0;
     }
     for (size_t off = 0; off + sizeof(int) <= size;) {
         auto *k = reinterpret_cast<kinfo_proc *>(buf + off);
@@ -213,12 +215,123 @@ int main() {
         off += k->ki_structsize;
     }
     std::free(buf);
+    return pid;
+}
+#if !defined(HLTB_NATIVE_REMOVE) && !defined(HLTB_NATIVE_RETRY)
+// Failed before anything was loaded into ShellUI, so a retry is safe.
+constexpr int kNotLoaded = 2;
+#ifdef HLTB_NATIVE_REPLACE
+// Undo records outlive their ShellUI; only those of the current one describe live hooks.
+static bool hooked(pid_t pid, const char *undo_path) {
+    undo_record undo{};
+    FILE *f = std::fopen(undo_path, "rb");
+    if (!f)
+        return false;
+    bool ok = std::fread(&undo, 1, sizeof undo, f) == sizeof undo;
+    std::fclose(f);
+    return !ok || undo.q.pid == pid;
+}
+#endif
+#ifdef HLTB_NATIVE_AUTOSTART
+static bool enable_annotations() {
+    FILE *f = std::fopen(HLTB_NATIVE_ENABLE, "w");
+    return f && !std::fclose(f);
+}
+#endif
+static int install(pid_t pid) {
+#ifndef HLTB_NATIVE_REPLACE
+    char marker[128] = {0};
+    FILE *f = std::fopen(HLTB_NATIVE_LOG, "r");
+    if (f) {
+        std::fgets(marker, sizeof marker, f);
+        std::fclose(f);
+        int prev = 0;
+        if (std::sscanf(marker, "entered pid=%d", &prev) == 1 && prev == pid) {
+            std::puts("Native payload already resident; refusing duplicate");
+            return 1;
+        }
+    }
+#else
+    // Replacement is permitted only after the old hooks have been restored.
+    if (hooked(pid, HLTB_NATIVE_TEXT ".undo") || hooked(pid, HLTB_NATIVE_UPDATE ".undo")) {
+        std::puts("Restore previous native hooks first");
+        return 1;
+    }
+#endif
+#ifndef HLTB_RENDER_PROBE
+    if (hltb_export_catalog())
+        return kNotLoaded;
+#endif
+    unlink(HLTB_NATIVE_TEXT);
+    unlink(HLTB_NATIVE_UPDATE);
+#ifndef HLTB_RENDER_PROBE
+    unlink(HLTB_NATIVE_ENABLE);
+#endif
+    auto r =
+        common_fps::ps5::inject_shellui_stable(pid, shell_native_blob, sizeof shell_native_blob);
+    std::printf("native inject pid=%d attach=%d mapped=%d imports=%u unresolved=%u thread=%d "
+                "detach=%d auth-restored=%d\n",
+                pid, r.attached, r.elf_loaded, r.imports_resolved, r.imports_unresolved,
+                r.pthread_create_ok, r.detached, r.auth_restored);
+    std::fflush(stdout);
+    if (!r.pthread_create_ok)
+        return r.attached ? 1 : kNotLoaded;
+    if (!patch(pid, HLTB_NATIVE_TEXT, false))
+        return 1;
+#ifndef HLTB_RENDER_PROBE
+    if (!patch(pid, HLTB_NATIVE_UPDATE, false)) {
+        (void)patch(pid, HLTB_NATIVE_TEXT, true);
+        return 1;
+    }
+#endif
+#ifdef HLTB_NATIVE_AUTOSTART
+    if (!enable_annotations()) {
+        std::perror("enable native annotations");
+        return 1;
+    }
+    std::puts("HowLongToBeat native annotations enabled");
+    std::fflush(stdout);
+#else
+    std::puts("Native observer online; rendering remains disabled for inspection");
+#endif
+    return 0;
+}
+#endif
+#ifdef HLTB_NATIVE_WATCHER
+// Rest mode restarts ShellUI, which drops the resident code: load it into each new one.
+static void keep_installed(pid_t pid) {
+    while (hltb_watcher_run(pid)) {
+        int rc = 0;
+        do {
+            pid = hltb_watcher_next_shellui(pid, find_shellui);
+            if (!pid)
+                return;
+            rc = kNotLoaded;
+            for (int i = 0; i < 3 && rc == kNotLoaded; i++) {
+                if (i)
+                    sleep(10);
+                if (access(HLTB_NATIVE_ENABLE, F_OK))
+                    return;
+                rc = install(pid);
+                // install() clears the marker; restore it so that a missing one always means
+                // the user disabled annotations.
+                if (rc && !enable_annotations())
+                    return;
+            }
+            wlog_printf("reattach shellui=%d rc=%d\n", static_cast<int>(pid), rc);
+            // Never load twice into one ShellUI: after a failure, wait for the next.
+        } while (rc);
+    }
+}
+#endif
+int main() {
+    pid_t pid = find_shellui();
     if (!pid)
         return 1;
 #ifdef HLTB_NATIVE_REMOVE
     // Let the frame callback dispose its sibling labels before restoring hooks.
 #ifndef HLTB_RENDER_PROBE
-    unlink("/system_tmp/hltb-native.enable");
+    unlink(HLTB_NATIVE_ENABLE);
     usleep(400000);
 #endif
     bool a = patch(pid, HLTB_NATIVE_TEXT, true);
@@ -239,68 +352,13 @@ int main() {
         return 1;
     }
     return 0;
-#endif
-#ifndef HLTB_NATIVE_REPLACE
-    char marker[128] = {0};
-    FILE *f = std::fopen(HLTB_NATIVE_LOG, "r");
-    if (f) {
-        std::fgets(marker, sizeof marker, f);
-        std::fclose(f);
-        int prev = 0;
-        if (std::sscanf(marker, "entered pid=%d", &prev) == 1 && prev == pid) {
-            std::puts("Native payload already resident; refusing duplicate");
-            return 1;
-        }
-    }
 #else
-    // Replacement is permitted only after the old hooks have been restored.
-    if (access(HLTB_NATIVE_TEXT ".undo", F_OK) == 0 ||
-        access(HLTB_NATIVE_UPDATE ".undo", F_OK) == 0) {
-        std::puts("Restore previous native hooks first");
-        return 1;
-    }
-#endif
-#ifndef HLTB_RENDER_PROBE
-    if (hltb_export_catalog())
-        return 1;
-#endif
-    unlink(HLTB_NATIVE_TEXT);
-    unlink(HLTB_NATIVE_UPDATE);
-#ifndef HLTB_RENDER_PROBE
-    unlink("/system_tmp/hltb-native.enable");
-#endif
-    auto r =
-        common_fps::ps5::inject_shellui_stable(pid, shell_native_blob, sizeof shell_native_blob);
-    std::printf("native inject pid=%d attach=%d mapped=%d imports=%u unresolved=%u thread=%d "
-                "detach=%d auth-restored=%d\n",
-                pid, r.attached, r.elf_loaded, r.imports_resolved, r.imports_unresolved,
-                r.pthread_create_ok, r.detached, r.auth_restored);
-    std::fflush(stdout);
-    if (!r.pthread_create_ok)
-        return 1;
-    if (!patch(pid, HLTB_NATIVE_TEXT, false))
-        return 1;
-#ifndef HLTB_RENDER_PROBE
-    if (!patch(pid, HLTB_NATIVE_UPDATE, false)) {
-        (void)patch(pid, HLTB_NATIVE_TEXT, true);
-        return 1;
-    }
-#endif
-#ifdef HLTB_NATIVE_AUTOSTART
-    FILE *enabled = std::fopen("/system_tmp/hltb-native.enable", "w");
-    if (!enabled) {
-        std::perror("enable native annotations");
-        return 1;
-    }
-    std::fclose(enabled);
-    std::puts("HowLongToBeat native annotations enabled");
-    std::fflush(stdout);
+    int rc = install(pid);
 #ifdef HLTB_NATIVE_WATCHER
-    hltb_watcher_run(pid);
+    if (!rc)
+        keep_installed(pid);
 #endif
-#else
-    std::puts("Native observer online; rendering remains disabled for inspection");
+    return rc;
 #endif
-    return 0;
 #endif
 }
