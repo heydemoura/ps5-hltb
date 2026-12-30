@@ -54,24 +54,32 @@ Completionist: 31h 51m
 
 ## Behavior and limits
 
-- Reads installed PS5 JSON and PS4 SFO title metadata without modifying them.
+- Reads installed PS5 JSON, PS4 SFO, and `/system_data/priv/mms/app.db` metadata without
+  modifying them, mapping `conceptId` and localized `conceptName` aliases back to each game's
+  canonical English title.
+- Detects both text-titled games (`post-cover-concept-name`) and logo-artwork games (via the Game
+  Hub's `ReactImageBox` logo/cover URI on `sub-text-1` updates) without extra method hooks.
 - Resolves native methods and fields through Mono metadata; never reuses ASLR
   addresses from a previous session. Hook prologues must match supported
   instruction sequences or installation is rejected.
 - Queries HowLongToBeat's website search, matches the game title, and reads
   `comp_main`, `comp_plus` and `comp_100` in seconds. Trademarks are removed from search terms and ignored
-  when matching. Edition names and numerals remain significant.
+  when matching; ASCII punctuation separates search words (apostrophes stay). Edition names and numerals remain significant.
 - Missing matches and missing/zero Main Story estimates leave the shell alone.
-  A failed title is not retried repeatedly during the same payload session.
+  A failed title retries after 24 hours (5 minutes on transient network errors).
 - Uses verified TLS with an embedded GlobalSign Root R46 certificate. The
   unofficial website API can change, and strict title matching can miss
-  localized names or edition differences.
+  unlisted editions.
 - Caches successful results for 30 days under `/user/hltb/cache.json`, including
-  across reboots. Valid file entries are displayed without a network lookup.
+  across reboots, and refreshes entries older than 7 days in the background
+  (stale-while-revalidate) so new releases pick up updated averages without
+  delaying display. On payload load, the privileged watcher pre-fetches all
+  uncached or stale commercial titles and watches `app.db` / `/user/appmeta` to
+  automatically sync newly installed games.
   The cache is bounded to 512 entries and 1 MiB and preserves unexpired records;
   an older `/system_tmp/hltb-cache.json` is migrated on first use. In-memory
   results share the file's expiry. Logs stay bounded in temporary storage.
-  ShellUI can access this `/user` path; its sandbox does not mount `/data`.
+  ShellUI can access this `/user` path; its sandbox does not mount `/data` or `/system_data`.
   No saved game or application database is edited.
 - Tracks one current game's UI control and coalesces pending updates. Game
   switches release the previous control and its ancestor handles on the UI

@@ -8,7 +8,7 @@
 #include <string.h>
 /* Ignore ASCII punctuation, trademark signs and case, preserving non-ASCII
  * title bytes. Do not strip edition names or numerals: those identify games. */
-static void normalize(const char *s, char *out, size_t cap) {
+void hltb_normalize(const char *s, char *out, size_t cap) {
     size_t n = 0;
     const unsigned char *p = (const unsigned char *)s;
     while (*p && n + 1 < cap) {
@@ -45,7 +45,7 @@ int hltb_parse_result(const char *json, const char *title, hltb_result *out) {
         return -1;
     }
     char wanted[1024];
-    normalize(title, wanted, sizeof wanted);
+    hltb_normalize(title, wanted, sizeof wanted);
     int status = 1;
     cJSON *item = NULL;
     cJSON_ArrayForEach(item, data) {
@@ -56,7 +56,7 @@ int hltb_parse_result(const char *json, const char *title, hltb_result *out) {
             !cJSON_IsNumber(secs))
             continue;
         char norm[1024];
-        normalize(name->valuestring, norm, sizeof norm);
+        hltb_normalize(name->valuestring, norm, sizeof norm);
         if (strcmp(wanted, norm))
             continue;
         if (!isfinite(secs->valuedouble) || secs->valuedouble <= 0 ||
@@ -106,7 +106,10 @@ char *hltb_search_body(const char *title) {
             p += 3;
             continue;
         }
-        copy[copied++] = (char)*p++;
+        /* HLTB finds nothing for words with punctuation attached ("-Kimetsu",
+         * "Yaiba-"), so ASCII punctuation separates words; apostrophes stay. */
+        copy[copied++] = *p < 128 && ispunct(*p) && *p != '\'' ? ' ' : (char)*p;
+        p++;
     }
     copy[copied] = 0;
     char *state = NULL;
