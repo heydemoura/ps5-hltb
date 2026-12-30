@@ -94,7 +94,13 @@ retry-native: build/retry-native.elf
 
 build/catalog-export.o: tools/export_catalog.c src/catalog.h | build
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
-build/watcher.o: tools/watcher.c src/catalog.h src/cache.h src/hltb.h | build
+build/sqlite3.o: src/sqlite3.c src/sqlite3.h | build
+	$(CC) -O2 -c -o $@ $<
+build/mystats.o: src/mystats.c src/mystats.h src/sqlite3.h | build
+	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
+build/mytrophies.o: src/mytrophies.cpp src/data.cpp src/data.hpp src/mystats.h | build
+	$(CXX) -std=c++17 -O2 -Isrc -c -o $@ $<
+build/watcher.o: tools/watcher.c src/mystats.h src/catalog.h src/cache.h src/hltb.h | build
 	$(CC) $(CFLAGS) -Isrc -c -o $@ $<
 build/hltb-native.o: src/hltb.c src/hltb.h | build
 	$(CC) $(CFLAGS) -Isrc -Ithird_party/cJSON -c -o $@ $<
@@ -128,7 +134,7 @@ disable-native: build/disable-native.elf
 
 
 # Main deliverable: one ELF injects the renderer, enables annotations, and keeps cache/catalog fresh.
-build/hltb.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/watcher.o build/catalog-native.o build/catalog-appdb.o build/catalog-snapshot.o build/cjson-native.o build/hltb-native.o build/http-native.o build/cache-native.o build/shell_native_blob.h src/native_protocol.h
+build/hltb.elf: tools/inject_native.cpp $(LOADER)/stable_shellui_injector.cpp $(LOADER)/remote_call.cpp build/loader-bridge.o build/loader-pt.o build/catalog-export.o build/watcher.o build/mystats.o build/mytrophies.o build/sqlite3.o build/catalog-native.o build/catalog-appdb.o build/catalog-snapshot.o build/cjson-native.o build/hltb-native.o build/http-native.o build/cache-native.o build/shell_native_blob.h src/native_protocol.h
 	$(CXX) -DHLTB_NATIVE_AUTOSTART -DHLTB_NATIVE_WATCHER -std=c++20 -O2 -Isrc -Ibuild -I$(LOADER) -I$(SHSRV) -o $@ $(filter %.cpp %.o,$^) -lSceNet -lSceSsl -lSceHttp2
 
 build/test-storage: tests/test_storage.c src/cache.c src/hltb.c src/catalog.c src/catalog_appdb.c src/catalog_snapshot.c third_party/cJSON/cJSON.c src/cache.h src/catalog.h src/hltb.h | build

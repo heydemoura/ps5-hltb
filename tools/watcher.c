@@ -4,6 +4,7 @@
 #include "cache.h"
 #include "catalog.h"
 #include "hltb.h"
+#include "mystats.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -187,6 +188,12 @@ void hltb_watcher_run(pid_t shellui_pid) {
     time_t last_appdb = file_mtime("/system_data/priv/mms/app.db");
     time_t last_appmeta = file_mtime("/user/appmeta");
     time_t last_periodic = time(NULL);
+    char why[400] = {0};
+    int mine = hltb_mystats_export(why, sizeof why);
+    wlog_printf("own stats files=%d %s\n", mine, why);
+    hltb_mytrophies_export(why, sizeof why);
+    wlog_printf("own trophies %s\n", why);
+    time_t last_stats = time(NULL);
     if (sync_all(self, shellui_pid, 0))
         last_periodic = time(NULL) - HLTB_WATCHER_REFRESH_CHECK_SECS + 300;
     while (watcher_active(self, shellui_pid)) {
@@ -198,6 +205,11 @@ void hltb_watcher_run(pid_t shellui_pid) {
         time_t cur_appdb = file_mtime("/system_data/priv/mms/app.db");
         time_t cur_appmeta = file_mtime("/user/appmeta");
         time_t now = time(NULL);
+        if (now - last_stats >= 600) {
+            last_stats = now;
+            (void)hltb_mystats_export(why, sizeof why);
+            (void)hltb_mytrophies_export(why, sizeof why);
+        }
         if (cur_appdb != last_appdb || cur_appmeta != last_appmeta) {
             last_appdb = cur_appdb;
             last_appmeta = cur_appmeta;

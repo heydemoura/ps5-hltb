@@ -418,6 +418,7 @@ struct tracked {
     int index, rendered, measure_attempts, measure_ready;
     int fallback;
     int label_initialized, container_initialized;
+    int lines;
     unsigned visibility_samples;
     int visibility_state;
     unsigned revision;
@@ -708,14 +709,14 @@ static void render(struct tracked *t) {
             if (label && container && metric_width(label, &width) && width > 0 && width <= 600 &&
                 get_float(measure_height, label, &height) && height > 0 && height <= 480 &&
                 call(measure_lines, label, NULL, &line_count) && line_count &&
-                *(int *)mono_object_unbox(line_count) == 3) {
+                *(int *)mono_object_unbox(line_count) == t->lines) {
                 t->panel_width = width + t->pad_left + t->pad_right;
                 t->panel_height = height + t->pad_top + t->pad_bottom;
                 if (set_float(set_width, label, width) && set_float(set_height, label, height) &&
                     set_float(set_width, container, t->panel_width) &&
                     set_float(set_height, container, t->panel_height)) {
                     t->measure_ready = 1;
-                    log_event("metrics measured lines=3 text=%g,%g panel=%g,%g\n",
+                    log_event("metrics measured text=%g,%g panel=%g,%g\n",
                               (double)width, (double)height, (double)t->panel_width,
                               (double)t->panel_height);
                 }
@@ -727,7 +728,8 @@ static void render(struct tracked *t) {
     }
     if (t->rendered < 0 || atomic_load_explicit(&cache[t->index].state, memory_order_acquire) != 2)
         return;
-    const float height = 48.0f * 3;
+    t->lines = 3;
+    float height = 48.0f * 3;
     t->pad_left = t->pad_right = 24.0f;
     t->pad_top = t->pad_bottom = 13.0f;
     void *label = mono_object_new(mono_domain_get(), label_class);
@@ -739,14 +741,54 @@ static void render(struct tracked *t) {
     if (!call(label_ctor, label, NULL, NULL))
         goto fail;
     t->label_initialized = 1;
-    char metrics[320];
+    char metrics[640];
     pthread_mutex_lock(&cache_mutex);
     snprintf(metrics, sizeof metrics, "%s", cache[t->index].label);
     pthread_mutex_unlock(&cache_mutex);
+    {
+        /* Append the player's own history and trophies, when the watcher has written them. */
+        static const char *const kinds[] = {"stats", "trophy"};
+        int extra = 0;
+        for (size_t k = 0; k < 2; k++) {
+            static char file[48 * 1024];
+            char path[96], key[24], mine[192];
+            snprintf(path, sizeof path, "/system_tmp/hltb-my-%s.txt", kinds[k]);
+            FILE *f = fopen(path, "r");
+            if (!f)
+                continue;
+            size_t got = fread(file, 1, sizeof file - 1, f);
+            fclose(f);
+            file[got] = 0;
+            /* Records are "@TITLEID\ntext\n"; a later one replaces an earlier one. */
+            snprintf(key, sizeof key, "@%s\n", games[t->index].id);
+            const char *hit = NULL;
+            for (const char *at = file; (at = strstr(at, key)) != NULL; at++)
+                hit = at + strlen(key);
+            if (!hit)
+                continue;
+            const char *end = strstr(hit, "\n@");
+            size_t n = end ? (size_t)(end - hit) : strlen(hit);
+            while (n && hit[n - 1] == '\n')
+                n--;
+            if (n >= sizeof mine)
+                n = sizeof mine - 1;
+            memcpy(mine, hit, n);
+            mine[n] = 0;
+            size_t used = strlen(metrics);
+            if (!n || used + n + 2 > sizeof metrics)
+                continue;
+            snprintf(metrics + used, sizeof metrics - used, "\n%s", mine);
+            extra++;
+            for (const char *c = mine; *c; c++)
+                extra += *c == '\n';
+        }
+        t->lines = 3 + extra;
+    }
     void *text = mono_string_new(mono_domain_get(), metrics);
     uint32_t text_handle = text ? retain(text) : 0;
     void *text_args[] = {text};
-    int max_lines = 3;
+    height = 48.0f * t->lines;
+    int max_lines = t->lines;
     void *line_args[] = {&max_lines};
     bool fit = true;
     void *fit_args[] = {&fit};
