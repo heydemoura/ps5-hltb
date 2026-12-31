@@ -25,6 +25,7 @@ No PC proxy, account or API key is needed.
 | Firmware | Versions tested on a console |
 | --- | --- |
 | 13.60 | v0.3.0, v0.3.1 |
+| 13.00 | Tested, version not recorded |
 | 12.20 | v0.1.0, v0.2.0 |
 
 v0.3.0 and later have not been tested on 12.20 yet. No other firmware has been tested.
