@@ -26,11 +26,12 @@ deploy: build/hltb.elf
 
 HOST_CC ?= cc
 .PHONY: test deploy
-test: build/test-hltb build/test-storage build/test-runtime build/test-http
+test: build/test-hltb build/test-storage build/test-runtime build/test-http build/test-watcher
 	./build/test-hltb
 	./build/test-storage
 	./build/test-runtime
 	./build/test-http
+	./build/test-watcher
 build/test-hltb: tests/test_hltb.c src/hltb.c third_party/cJSON/cJSON.c src/hltb.h
 	mkdir -p build
 	$(HOST_CC) -Wno-deprecated-declarations -Wall -Wextra -Werror -g -fsanitize=address,undefined -Isrc -Ithird_party/cJSON -o $@ $(filter %.c,$^)
@@ -165,3 +166,6 @@ build/test-runtime: tests/test_runtime.c src/playtime_native.c src/hltb.c third_
 
 build/test-http: tests/test_http.c src/http_ps5.c src/hltb.c src/hltb.h third_party/cJSON/cJSON.c | build
 	$(HOST_CC) -Wno-deprecated-declarations -Wall -Wextra -Werror -g -fsanitize=address,undefined -Isrc -Ithird_party/cJSON -o $@ tests/test_http.c src/hltb.c third_party/cJSON/cJSON.c
+
+build/test-watcher: tests/test_watcher.c tools/watcher.c src/cache.h src/catalog.h src/hltb.h | build
+	$(HOST_CC) -Wall -Wextra -Werror -g -fsanitize=address,undefined -Isrc -o $@ $<

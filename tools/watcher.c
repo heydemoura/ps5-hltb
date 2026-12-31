@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Privileged background watcher: pre-fetches HLTB times on payload load, refreshes
- * entries older than 7 days, and re-exports the catalog when new games are installed. */
+ * entries older than 7 days, re-exports the catalog when new games are installed, and
+ * waits for the next ShellUI when the current one exits (rest mode restarts it). */
 #include "cache.h"
 #include "catalog.h"
 #include "hltb.h"
@@ -14,15 +15,19 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef HLTB_WATCHER_PID
 #define HLTB_WATCHER_PID "/system_tmp/hltb-watcher.pid"
 #define HLTB_WATCHER_LOG "/system_tmp/hltb-watcher.log"
+#endif
 #define HLTB_WATCHER_POLL_SECS 15
 #define HLTB_WATCHER_REFRESH_CHECK_SECS (6 * 3600)
 #define HLTB_NEGATIVE_RETRY_SECS 86400
+/* A new ShellUI must stay up this long before it is safe to inject into. */
+#define HLTB_WATCHER_SETTLE_SECS 30
 
 static FILE *wlog;
 
-static void wlog_printf(const char *fmt, ...) {
+void wlog_printf(const char *fmt, ...) {
     if (!wlog)
         return;
     if (ftell(wlog) > 6144) {
@@ -51,11 +56,8 @@ static int write_pid_file(pid_t self) {
     return rename(tmp, HLTB_WATCHER_PID);
 }
 
-static int watcher_active(pid_t self, pid_t shellui_pid) {
-    if (access("/system_tmp/hltb-native.enable", F_OK) != 0)
-        return 0;
-    if (kill(shellui_pid, 0) != 0 && errno == ESRCH)
-        return 0;
+/* Another hltb.elf takes over by writing its own pid. */
+static int watcher_owner(pid_t self) {
     FILE *f = fopen(HLTB_WATCHER_PID, "r");
     if (!f)
         return 0;
@@ -63,6 +65,15 @@ static int watcher_active(pid_t self, pid_t shellui_pid) {
     int got = fscanf(f, "%d", &owner);
     fclose(f);
     return got == 1 && owner == (int)self;
+}
+
+static int shellui_gone(pid_t shellui_pid) {
+    return kill(shellui_pid, 0) != 0 && errno == ESRCH;
+}
+
+static int watcher_active(pid_t self, pid_t shellui_pid) {
+    return access("/system_tmp/hltb-native.enable", F_OK) == 0 && !shellui_gone(shellui_pid) &&
+           watcher_owner(self);
 }
 
 static time_t file_mtime(const char *path) {
@@ -163,7 +174,28 @@ static int sync_all(pid_t self, pid_t shellui_pid, int reexport) {
     return net_errors >= 3;
 }
 
-void hltb_watcher_run(pid_t shellui_pid) {
+/* Waits for a ShellUI other than `old` to settle. Returns 0 if another watcher took over. */
+pid_t hltb_watcher_next_shellui(pid_t old, pid_t (*find)(void)) {
+    pid_t self = getpid(), seen = 0;
+    int stable = 0;
+    time_t last = time(NULL);
+    while (watcher_owner(self)) {
+        sleep(1);
+        pid_t pid = find();
+        time_t now = time(NULL);
+        /* A clock jump means the console slept in between: settle again after waking. */
+        if (!pid || pid == old || pid != seen || now < last || now - last > 5)
+            stable = 0;
+        else if (++stable >= HLTB_WATCHER_SETTLE_SECS)
+            return pid;
+        seen = pid;
+        last = now;
+    }
+    return 0;
+}
+
+/* Returns 1 when ShellUI exited, 0 when annotations were disabled or another watcher took over. */
+int hltb_watcher_run(pid_t shellui_pid) {
     /* Close stdio so elfldr/deploy clients receive EOF right after startup output. */
     fflush(stdout);
     fflush(stderr);
@@ -176,13 +208,12 @@ void hltb_watcher_run(pid_t shellui_pid) {
             close(devnull);
     }
     pid_t self = getpid();
-    wlog = fopen(HLTB_WATCHER_LOG, "w");
+    if (!wlog)
+        wlog = fopen(HLTB_WATCHER_LOG, "w");
     wlog_printf("watcher started pid=%d shellui=%d\n", (int)self, (int)shellui_pid);
     if (write_pid_file(self)) {
         wlog_printf("failed to write pid file\n");
-        if (wlog)
-            fclose(wlog);
-        return;
+        return 0;
     }
     time_t last_appdb = file_mtime("/system_data/priv/mms/app.db");
     time_t last_appmeta = file_mtime("/user/appmeta");
@@ -210,8 +241,8 @@ void hltb_watcher_run(pid_t shellui_pid) {
                 last_periodic = time(NULL) - HLTB_WATCHER_REFRESH_CHECK_SECS + 300;
         }
     }
-out:
-    wlog_printf("watcher exiting pid=%d\n", (int)self);
-    if (wlog)
-        fclose(wlog);
+out:;
+    int gone = shellui_gone(shellui_pid) && watcher_owner(self);
+    wlog_printf("watcher %s pid=%d\n", gone ? "lost shellui" : "exiting", (int)self);
+    return gone;
 }
