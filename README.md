@@ -20,6 +20,15 @@ The earlier title-annotation version is available in release `v0.1.0`.
 Queries use game titles and run directly from the console over verified HTTPS.
 No PC proxy, account or API key is needed.
 
+## Tested firmware
+
+| Firmware | Versions tested on a console |
+| --- | --- |
+| 13.60 | v0.3.0, v0.3.1 |
+| 12.20 | v0.1.0, v0.2.0 |
+
+v0.3.0 and later have not been tested on 12.20 yet. No other firmware has been tested.
+
 ## Build and run
 
 Install the [ps5-payload-dev SDK](https://github.com/ps5-payload-dev/sdk) and
@@ -94,8 +103,8 @@ Completionist: 31h 51m
   The three-line height is measured by the native renderer, and the scene keeps
   metrics visible independently of Play Game focus. The existing game title
   and played-time text are preserved.
-- Firmware 12.20 is the only firmware tested. This is an experimental homebrew
-  payload. Rest mode restarts ShellUI and drops the resident code; the watcher loads
+- This is an experimental homebrew payload; see [Tested firmware](#tested-firmware).
+  Rest mode restarts ShellUI and drops the resident code; the watcher loads
   it again once the new ShellUI has been up for 30 seconds. A reboot removes it.
   Loading a duplicate into the same ShellUI is refused.
 
